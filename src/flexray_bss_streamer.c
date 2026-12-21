@@ -53,22 +53,21 @@ static inline uint32_t dma_ring_write_idx(uint dma_chan, volatile uint8_t *ring_
     return (wa - (uint32_t)(uintptr_t)ring_base) & ring_mask;
 }
 
-// Read-only accessors for FR1's raw live ring buffer
-uint32_t __time_critical_func(streamer_fr1_prev_write_idx)(void)
+// Read-only accessors for the raw live ring buffers (fr2 = false: FR1 receiver, true: FR2 receiver)
+uint32_t __time_critical_func(streamer_prev_write_idx)(bool fr2)
 {
-    return fr1_prev_write_idx;
+    return fr2 ? fr2_prev_write_idx : fr1_prev_write_idx;
 }
 
-uint32_t __time_critical_func(streamer_fr1_current_write_idx)(void)
+uint32_t __time_critical_func(streamer_current_write_idx)(bool fr2)
 {
-    return dma_ring_write_idx(dma_data_from_fr1_chan, fr1_ring_buffer, FR1_RING_MASK);
+    return fr2 ? dma_ring_write_idx(dma_data_from_fr2_chan, fr2_ring_buffer, FR2_RING_MASK)
+               : dma_ring_write_idx(dma_data_from_fr1_chan, fr1_ring_buffer, FR1_RING_MASK);
 }
 
-void __time_critical_func(streamer_fr1_read_bytes)(uint32_t start, uint8_t *out, uint32_t n)
+uint8_t __time_critical_func(streamer_read_byte)(bool fr2, uint32_t idx)
 {
-    for (uint32_t i = 0; i < n; i++) {
-        out[i] = fr1_ring_buffer[(start + i) & FR1_RING_MASK];
-    }
+    return fr2 ? fr2_ring_buffer[idx & FR2_RING_MASK] : fr1_ring_buffer[idx & FR1_RING_MASK];
 }
 
 // ===================== Cross-core notification ring =====================
@@ -173,13 +172,15 @@ void __time_critical_func(streamer_irq0_handler)(void)
         volatile uint8_t *ring_base = is_fr2 ? fr2_ring_buffer : fr1_ring_buffer;
         uint32_t ring_mask = is_fr2 ? FR2_RING_MASK : FR1_RING_MASK;
 
-        uint8_t h0 = ring_base[(start_idx + 0) & ring_mask];
-        uint8_t h1 = ring_base[(start_idx + 1) & ring_mask];
-        uint8_t h4 = ring_base[(start_idx + 4) & ring_mask];
-        current_frame_id = (uint16_t)(((uint16_t)(h0 & 0x07) << 8) | h1);
-        current_cycle_count = (uint8_t)(h4 & 0x3F);
+        uint8_t header[5];
+        for (uint32_t i = 0; i < 5; i++) {
+            header[i] = ring_base[(start_idx + i) & ring_mask];
+        }
+        current_frame_id = (uint16_t)(((uint16_t)(header[0] & 0x07) << 8) | header[1]);
+        current_cycle_count = (uint8_t)(header[4] & 0x3F);
 
-        try_inject_frame(current_frame_id, current_cycle_count);
+        // Adjacency-triggered injection arms at the end of a channel's trigger frame.
+        injection_on_frame_end(header);
     }
 
     uint32_t encoded = notify_encode(is_fr2, 0, ((irq_counter++) & 0x3FFFF), (uint16_t)idx);

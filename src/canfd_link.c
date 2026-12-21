@@ -48,6 +48,7 @@ flexray_rx_stats_t g_flexray_rx_stats;
 #define RATE_CONFIRM_MS            3000
 #define MAX_SUBSCRIPTIONS          64
 #define REPLY_QUEUE_LEN            16
+#define STATUS_PAGE_MAX            4
 // INVENTORY frames per GET_INVENTORY call (3 IDs each), so one call can't hog the link.
 #define INVENTORY_FRAMES_PER_CMD   8
 #define POST_ACTION_TIMEOUT_MS     200
@@ -318,6 +319,11 @@ static uint8_t ack(uint8_t *reply, const uint8_t *cmd_frame, uint8_t status)
     return 3;
 }
 
+static void put_u16(uint8_t *p, uint16_t v)
+{
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8);
+}
+
 static void build_status_page(uint8_t page, uint8_t *d)
 {
     memset(d, 0, 64);
@@ -364,7 +370,8 @@ static void build_status_page(uint8_t page, uint8_t *d)
         put_u32(d + 12, stats.mirrored_rx);
         put_u32(d + 16, g_flexray_rx_stats.null_frames);
         put_u32(d + 20, stats.fwd_injected);
-        // 4 channels x 10 bytes: [u16 target_id][u8 configured][u8 rsvd][u32 inject_fire][u16 not_armed (low 16 bits)]
+        // 4 channels x 10 bytes: [u16 target_id][u8 configured][u8 stale (saturating)][u32 inject_fire]
+        // [u16 not_armed (low 16 bits)]
         for (uint8_t i = 0; i < MAX_INJECTION_CHANNELS && i < 4; i++) {
             injection_channel_funnel_t f;
             injection_channel_get_funnel(i, &f);
@@ -372,35 +379,88 @@ static void build_status_page(uint8_t page, uint8_t *d)
             c[0] = (uint8_t)f.target_id;
             c[1] = (uint8_t)(f.target_id >> 8);
             c[2] = f.configured ? 1 : 0;
+            c[3] = f.stale > 255u ? 255u : (uint8_t)f.stale;
             put_u32(c + 4, f.inject_fire);
             c[8] = (uint8_t)f.not_armed;
             c[9] = (uint8_t)(f.not_armed >> 8);
         }
+    } else if (page == 2 || page == 3) {
+        // Page 2: channels 0-1, page 3: channels 2-3, in full, 28 bytes each from byte 4:
+        // [u16 target_id][u16 trigger_id][u32 trigger][u32 full_match][u32 not_armed][u32 stale]
+        // [u32 aborted][u32 inject_fire]
+        for (uint8_t k = 0; k < 2; k++) {
+            uint8_t i = (uint8_t)((page - 2) * 2 + k);
+            if (i >= MAX_INJECTION_CHANNELS) break;
+            injection_channel_funnel_t f;
+            injection_channel_get_funnel(i, &f);
+            uint8_t *c = d + 4 + k * 28;
+            put_u16(c, f.target_id);
+            put_u16(c + 2, f.trigger_id);
+            put_u32(c + 4, f.trigger);
+            put_u32(c + 8, f.full_match);
+            put_u32(c + 12, f.not_armed);
+            put_u32(c + 16, f.stale);
+            put_u32(c + 20, f.aborted);
+            put_u32(c + 24, f.inject_fire);
+        }
+    } else if (page == 4) {
+        // Channel table, 15 bytes per channel 0-3 from byte 4: [u16 payload_id][u16 target_id]
+        // [u8 cycle_mask][u8 cycle_base][u8 flags][u32 payload_rx][u16 payload_overwritten]
+        // [u16 payload_rejected]. flags: b0 configured, b1 source FR1 (else FR2),
+        // b2 direction toward FR2 (else FR1), b3 gate enabled. 16-bit counters are the low bits.
+        for (uint8_t i = 0; i < MAX_INJECTION_CHANNELS && i < 4; i++) {
+            injection_channel_funnel_t f;
+            injection_channel_get_funnel(i, &f);
+            uint8_t *c = d + 4 + i * 15;
+            put_u16(c, f.payload_id);
+            put_u16(c + 2, f.target_id);
+            c[4] = f.cycle_mask;
+            c[5] = f.cycle_base;
+            c[6] = (uint8_t)((f.configured ? 1 : 0) | (f.source_mask == FROM_FR1 ? 2 : 0) |
+                             (f.direction == INJECT_DIRECTION_TO_FR2 ? 4 : 0) | (f.gate_enabled ? 8 : 0));
+            put_u32(c + 7, f.payload_rx);
+            put_u16(c + 11, (uint16_t)f.payload_overwritten);
+            put_u16(c + 13, (uint16_t)f.payload_rejected);
+        }
     }
 }
 
-static uint8_t cmd_channel_configure(const uint8_t *a, uint8_t n)
+// [schema_ver][field_len][fields], same as the USB op 0x92. 14 bytes:
+//   u16 target_id, u16 trigger_id, u8 source_mask, u8 direction, u8 cycle_mask, u8 cycle_base,
+//   u8 gate_enabled, u8 gate_byte_offset, u8 gate_mask, u8 gate_expect, u16 payload_id (0 = target_id)
+// Reply (status OK or BAD_ARG/NO_SPACE from the channel table): [channel index or 0xFF][CFG_RESULT_*]
+static uint8_t cmd_channel_configure(const uint8_t *a, uint8_t n, uint8_t *reply_extra)
 {
-    // [schema_ver][field_len][fields] -- same v1 schema as the USB op 0x92:
-    // u16 target_id, u8 source_mask, u8 direction, u8 cycle_mask, u8 cycle_base,
-    // u8 gate_enabled, u8 gate_byte_offset, u8 gate_mask, u8 gate_expect
+    reply_extra[0] = 0xFF;
+    reply_extra[1] = INJ_CFG_BAD_ARG;
     if (n < 2 || (uint8_t)(n - 2) < a[1]) return ST_BAD_LENGTH;
-    if ((a[0] >> 4) != 1) return ST_BAD_VERSION;
-    if (a[1] < 10) return ST_BAD_LENGTH;
+    uint8_t major = a[0] >> 4;
+    if (major != 2 && major != 3) return ST_BAD_VERSION;
+    if (a[1] < (major == 3 ? 14 : 12)) return ST_BAD_LENGTH;
     const uint8_t *f = a + 2;
     uint16_t target_id = (uint16_t)(f[0] | (f[1] << 8));
-    if (target_id == 0 || target_id > 2047) return ST_BAD_ARG;
-    if (!injection_channel_configure(target_id, f[2], f[3], f[4], f[5], f[6] != 0, f[7], f[8], f[9])) {
+    uint16_t trigger_id = (uint16_t)(f[2] | (f[3] << 8));
+    uint16_t payload_id = major == 3 ? (uint16_t)(f[12] | (f[13] << 8)) : target_id;
+    if (payload_id == 0) payload_id = target_id;
+    uint8_t slot = 0xFF;
+    injection_cfg_result_t r = injection_channel_configure(payload_id, target_id, trigger_id, f[4], f[5], f[6], f[7],
+                                                           f[8] != 0, f[9], f[10], f[11], &slot);
+    reply_extra[0] = r == INJ_CFG_OK ? slot : 0xFF;
+    reply_extra[1] = (uint8_t)r;
+    switch (r) {
+    case INJ_CFG_OK:
+        printf("Channel %u config: target_id=0x%03X trigger_id=0x%03X payload_id=0x%03X cycles &0x%02X==%u schema=v%u.%u\n",
+               slot, target_id, trigger_id, payload_id, f[6] & 0x3F, f[7], major, a[0] & 0xF);
+        return ST_OK;
+    case INJ_CFG_NO_SPACE:
         return ST_NO_SPACE;
+    default:
+        printf("Channel config rejected (%u): target_id=0x%03X payload_id=0x%03X\n", (unsigned)r, target_id,
+               payload_id);
+        return ST_BAD_ARG;
     }
-    printf("Channel config: target_id=0x%03X schema=v%u.%u\n", target_id, a[0] >> 4, a[0] & 0xF);
-    return ST_OK;
 }
 
-static void put_u16(uint8_t *p, uint16_t v)
-{
-    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8);
-}
 
 // Queues up to INVENTORY_FRAMES_PER_CMD INVENTORY frames; the ACK (queued by the
 // caller after these) carries where to continue.
@@ -476,7 +536,7 @@ uint8_t canfd_link_dispatch_cmd(const uint8_t *frame, uint8_t len, uint8_t *repl
     switch (frame[1]) {
     case CMD_GET_STATUS: {
         uint8_t page = arg_len >= 1 ? a[0] : 0;
-        if (page > 1) return ack(reply, frame, ST_BAD_ARG);
+        if (page > STATUS_PAGE_MAX) return ack(reply, frame, ST_BAD_ARG);
         uint8_t d[64];
         build_status_page(page, d);
         queue_reply(CANID_STATUS, true, d, 64);
@@ -494,13 +554,27 @@ uint8_t canfd_link_dispatch_cmd(const uint8_t *frame, uint8_t len, uint8_t *repl
         }
         return ack(reply, frame, ST_OK);
 
-    case CMD_CHANNEL_CONFIGURE:
-        return ack(reply, frame, cmd_channel_configure(a, arg_len));
+    case CMD_CHANNEL_CONFIGURE: {
+        uint8_t extra[2];
+        uint8_t st = cmd_channel_configure(a, arg_len, extra);
+        n = ack(reply, frame, st);
+        if (st == ST_OK || st == ST_BAD_ARG || st == ST_NO_SPACE) {
+            reply[n++] = extra[0];
+            reply[n++] = extra[1];
+        }
+        return n;
+    }
 
     case CMD_CHANNEL_UNCONFIGURE:
+        // [u16 id]: the channel with payload_id == id, else every channel with target_id == id.
+        // reply[0] = channels removed.
         if (arg_len < 2) return ack(reply, frame, ST_BAD_LENGTH);
-        injection_channel_unconfigure((uint16_t)(a[0] | (a[1] << 8)));
-        return ack(reply, frame, ST_OK);
+        {
+            uint8_t removed = injection_channel_unconfigure((uint16_t)(a[0] | (a[1] << 8)));
+            n = ack(reply, frame, ST_OK);
+            reply[n++] = removed;
+            return n;
+        }
 
     case CMD_SUBSCRIBE:
         return ack(reply, frame, cmd_subscribe(a, arg_len));
@@ -588,8 +662,8 @@ static void handle_rx(const tcan_frame_t *f)
     uint8_t n;
 
     if (!f->extended) {
-        // Mirrored-ID injection payload for FlexRay frame f->id. A no-op unless a
-        // channel is configured for that ID.
+        // Injection payload on a channel's payload_id (target_id by default). A no-op unless a
+        // channel has that payload_id.
         if (injection_channel_submit_payload((uint16_t)f->id, f->data, f->len)) {
             stats.mirrored_rx++;
         }

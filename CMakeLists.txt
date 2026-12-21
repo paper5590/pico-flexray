@@ -28,7 +28,7 @@ set(PICO_BOARD seeed_xiao_rp2350 CACHE STRING "Board type")
 # Pull in Raspberry Pi Pico SDK (must be before project)
 include(pico_sdk_import.cmake)
 
-project(pico_flexray VERSION 0.2.1 LANGUAGES C CXX ASM)
+project(pico_flexray VERSION 0.4.0 LANGUAGES C CXX ASM)
 
 # Initialise the Raspberry Pi Pico SDK
 pico_sdk_init()
@@ -110,16 +110,6 @@ else()
     pico_enable_stdio_uart(pico_flexray 1)
 endif()
 
-# Generic live-header injection channels (flexray_fowarder_with_injector.c):
-# the first INJECT_SPLICE_OFFSET_BYTES payload bytes of an injected frame are
-# always left genuinely relayed from the live bus, never overridden by a
-# submitted payload -- this is what gives the injector's handoff enough
-# timing margin to be reliable. Larger values give more margin at the
-# cost of ceding more of the payload's front to whatever the real bus is
-# currently sending -- anything the host needs to control must live at or
-# after this offset.
-set(INJECT_SPLICE_OFFSET_BYTES "8" CACHE STRING
-    "Payload byte offset (from the start of the payload) where live-header injection starts overriding content; earlier bytes are always genuinely relayed")
 
 # Add the standard library to the build
 target_link_libraries(pico_flexray
@@ -151,7 +141,6 @@ target_compile_options(pico_flexray PRIVATE
 )
 
 target_compile_definitions(pico_flexray PRIVATE
-        INJECT_SPLICE_OFFSET_BYTES=${INJECT_SPLICE_OFFSET_BYTES}
         PICO_CRT0_IMAGE_TYPE_TBYB=1
         FW_VERSION_MAJOR=${PROJECT_VERSION_MAJOR}
         FW_VERSION_MINOR=${PROJECT_VERSION_MINOR}

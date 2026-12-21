@@ -77,16 +77,6 @@ static void print_stats(const stream_stats_t *s, uint32_t secs)
                (unsigned long)((psr >> 3) & 3u), (unsigned long)txbrp, (unsigned long)(txfqs & 0x3Fu));
     }
 
-    injection_shared_funnel_t shared;
-    injection_get_shared_funnel(&shared);
-    static injection_shared_funnel_t shared_prev;
-    printf("Injection shared funnel (/s): boundary=%lu stale=%lu header_read=%lu crc_fail=%lu\n",
-           (unsigned long)((shared.boundary - shared_prev.boundary) / secs),
-           (unsigned long)((shared.stale_boundary - shared_prev.stale_boundary) / secs),
-           (unsigned long)((shared.header_read - shared_prev.header_read) / secs),
-           (unsigned long)((shared.header_crc_fail - shared_prev.header_crc_fail) / secs));
-    shared_prev = shared;
-
     // Comparing consecutive stages' rates pinpoints which stage stops seeing
     // traffic (see the funnel counters' comment in flexray_fowarder_with_injector.c).
     static injection_channel_funnel_t prev[MAX_INJECTION_CHANNELS];
@@ -96,11 +86,13 @@ static void print_stats(const stream_stats_t *s, uint32_t secs)
         if (!f.configured) {
             continue;
         }
-        printf("Injection channel %u (target_id=0x%03X, /s): id_match=%lu full_match=%lu not_armed=%lu inject_fire=%lu\n",
-               i, f.target_id,
-               (unsigned long)((f.id_match - prev[i].id_match) / secs),
+        printf("Injection channel %u (0x%03X after 0x%03X, cycles &0x%02X==%u, payload 0x%03X; /s): trigger=%lu full_match=%lu not_armed=%lu stale=%lu aborted=%lu inject_fire=%lu\n",
+               i, f.target_id, f.trigger_id, f.cycle_mask, f.cycle_base, f.payload_id,
+               (unsigned long)((f.trigger - prev[i].trigger) / secs),
                (unsigned long)((f.full_match - prev[i].full_match) / secs),
                (unsigned long)((f.not_armed - prev[i].not_armed) / secs),
+               (unsigned long)((f.stale - prev[i].stale) / secs),
+               (unsigned long)((f.aborted - prev[i].aborted) / secs),
                (unsigned long)((f.inject_fire - prev[i].inject_fire) / secs));
         prev[i] = f;
     }
@@ -114,10 +106,10 @@ static void core1_entry(void)
 
     setup_stream(pio0, RXD_FR_1_PIN, TXEN_FR_2_PIN, RXD_FR_2_PIN, TXEN_FR_1_PIN);
 
-    // Busy-poll the live-header injection watch (see injection_poll_task()'s
-    // header comment); it returns immediately when injection is disabled.
+    // Injections arm in the streamer's frame-end interrupt; this loop finishes or
+    // withdraws them (injection_guard_task()).
     while (1) {
-        injection_poll_task();
+        injection_guard_task();
         core1_alive_counter++;
     }
 }
@@ -192,12 +184,12 @@ static void process_flexray(stream_stats_t *stats, uint32_t max_notifications)
             }
             if (is_valid_frame(&frame, header)) {
                 g_flexray_rx_stats.valid_frames++;
-                try_cache_last_target_frame(frame.frame_id, frame.cycle_count, expected_len, header);
-                injection_channel_observe_frame(frame.source, frame.frame_id, frame.cycle_count, expected_len, header);
-
                 // Null frame indicator (header byte 0 bit 5) clear = null frame:
                 // its payload carries no data, so don't forward it.
                 bool null_frame = ((frame.indicators >> 2) & 1u) == 0;
+                if (!null_frame) {
+                    injection_channel_observe_frame(frame.source, frame.frame_id, frame.cycle_count, expected_len, header);
+                }
                 // The inventory counts null slots too. In bypass the halves are bridged, so the side is unknown.
                 inventory_record(!box_is_mitm() ? FWD_SRC_BYPASS : (source == FROM_FR1 ? FWD_SRC_ECU : FWD_SRC_VEHICLE),
                                  frame.frame_id, frame.cycle_count, frame.payload_length_words, null_frame);

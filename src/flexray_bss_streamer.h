@@ -34,10 +34,12 @@ void setup_stream(PIO pio,
                   uint rx_pin_from_fr2, uint tx_en_pin_to_fr1);
 
 
-// Read-only accessors for FR1's raw live ring buffer
-uint32_t streamer_fr1_prev_write_idx(void);
-uint32_t streamer_fr1_current_write_idx(void);
-void streamer_fr1_read_bytes(uint32_t start, uint8_t *out, uint32_t n);
+// Read-only accessors for the raw live ring buffers (fr2 = false: FR1 receiver, true: FR2 receiver).
+// prev_write_idx is the end of the last complete frame on that side, i.e. where its next frame starts.
+// Both rings are the same size, so a ring index can be masked with FR1_RING_MASK either way.
+uint32_t streamer_prev_write_idx(bool fr2);
+uint32_t streamer_current_write_idx(bool fr2);
+uint8_t streamer_read_byte(bool fr2, uint32_t idx);
 
 // --- Cross-core notification ring (single producer on core1 ISR, single consumer on core0) ---
 // Encoded format: [31]=is_fr2, [30]=bus(0=FR12,1=FR34), [29:12]=seq(18 bits), [11:0]=ring index

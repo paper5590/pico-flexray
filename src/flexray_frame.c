@@ -193,7 +193,7 @@ void print_frame(flexray_frame_t *frame)
     {
         printf("%02X", frame->payload[i]);
     }
-    printf(",%02lX,", frame->frame_crc);
+    printf(",%02lX,", (unsigned long)frame->frame_crc);
     uint8_t src = frame->source;
     if (src == FROM_UNKNOWN) { printf("UNKNOWN"); }
     else {

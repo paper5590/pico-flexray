@@ -7,11 +7,35 @@
 #include "hardware/timer.h"
 #include "pico/time.h"
 
-
 #include "flexray_forwarder_with_injector.pio.h"
 #include "flexray_forwarder_with_injector.h"
-#include "flexray_injector_rules.h"
-#include "flexray_bss_streamer.h"
+
+// ===========================================================================
+// Adjacency-triggered whole-frame injection
+//
+// A channel replaces one FlexRay frame (target_id) relayed from one side with a
+// whole frame built from the host's payload. It is armed at the end of the frame
+// in the slot before it (trigger_id, same cycle): the forwarder toward the other
+// side takes the frame from its TX FIFO and sends it, from header byte 0, in place
+// of the next frame it relays, which is the genuine target. Nothing is spliced
+// mid-frame: the time from the trigger's end to the target's start (at least the
+// rest of the trigger's slot) is far more than building the frame and CRC takes.
+//
+// Requirements on the bus schedule (checked by the host against the inventory):
+// the trigger is the last frame before the target in the target's cycles, and no
+// other frame arrives on the target's source side between them.
+//
+// Host payloads (CAN ID = the channel's payload_id, target_id unless configured
+// otherwise) are prepared on core0 for the next matching cycle after the genuine
+// frame they were built from, used at most once, and only in that cycle. The
+// cycle-matched frame is built and handed to the DMA in the streamer's frame-end
+// interrupt on core1.
+//
+// Several channels may share a target_id (a multiplexed frame whose phases are
+// modified independently) if their cycle sets are disjoint. Each has its own
+// payload_id, payload slot, cached genuine frame (from its own cycles only), arm
+// state and counters, so a payload can only go out in its own channel's cycles.
+// ===========================================================================
 
 static PIO pio_forwarder_with_injector;
 static uint sm_forwarder_with_injector_to_fr1;
@@ -22,122 +46,85 @@ extern volatile int dma_inject_chan_to_fr2;
 static dma_channel_config injector_to_fr1_dc;
 static dma_channel_config injector_to_fr2_dc;
 
-// rules from flexray_injector_rules.h
-
 #define INJECT_FRAME_BYTES (MAX_FRAME_PAYLOAD_BYTES + 8)
 #define INJECT_FRAME_PADDED_BYTES ((INJECT_FRAME_BYTES + 3) & ~3)
-
 _Static_assert((INJECT_FRAME_PADDED_BYTES % sizeof(uint32_t)) == 0,
                "DMA frame storage must be padded to 32-bit words");
 
-typedef struct {
-    uint8_t valid;  // 1 if data[] is valid
-    uint16_t len;    // header + payload bytes + 3 CRC bytes (max 262)
-    uint8_t data[INJECT_FRAME_PADDED_BYTES] __attribute__((aligned(4)));
-} frame_template_t;
+#define INJECT_TEMPLATE_MAX_AGE_US 100000u
+#define INJECT_PAYLOAD_MAX_AGE_US 100000u
+#define INJECT_ARM_TIMEOUT_US 1000u
+#define INJECT_TX_FIFO_WORDS 8u
 
-static frame_template_t TEMPLATES[NUM_TRIGGER_RULES];
-
-// Host override storage: small ring to avoid malloc; single-consumer in ISR context
-typedef struct {
-    uint8_t valid;
-    uint16_t id;
-    uint8_t mask;
-    uint8_t base;
-    uint16_t len;
-    uint8_t data[MAX_FRAME_PAYLOAD_BYTES + 8];
-} host_override_t;
-
-#define HOST_OVERRIDE_CAP 4
-static volatile uint32_t host_override_head = 0;
-static volatile uint32_t host_override_tail = 0;
-static host_override_t host_overrides[HOST_OVERRIDE_CAP];
 // Off at boot: the box starts as a pure relay and only injects once the comma
 // explicitly enables it (CMD_INJECTOR_ENABLE).
 static volatile bool injector_enabled = false;
 
-static inline bool host_override_push(uint16_t id, uint8_t mask, uint8_t base, uint16_t len, const uint8_t *bytes)
-{
-    uint32_t next_head = (host_override_head + 1u) % HOST_OVERRIDE_CAP;
-    if (next_head == host_override_tail) {
-        // drop oldest on overflow
-        host_override_tail = (host_override_tail + 1u) % HOST_OVERRIDE_CAP;
-    }
-    host_override_t *slot = &host_overrides[host_override_head];
-    slot->id = id;
-    slot->mask = mask;
-    slot->base = base;
-    slot->len = len;
-    if (len > sizeof(slot->data)) len = sizeof(slot->data);
-    memcpy(slot->data, bytes, len);
-    __atomic_store_n(&slot->valid, 1, __ATOMIC_RELEASE);
-    host_override_head = next_head;
-    return true;
-}
+typedef struct {
+    uint8_t payload[MAX_FRAME_PAYLOAD_BYTES];
+    uint16_t len;
+    uint8_t cycle;          // the only cycle this payload may go out in
+    uint32_t time_us;
+} prepared_payload_t;
 
-static inline bool host_override_try_pop_for(uint16_t id, uint8_t cycle_count, uint8_t *out)
-{
-    uint32_t t = host_override_tail;
-    while (t != host_override_head) {
-        host_override_t *slot = &host_overrides[t];
-        uint8_t v = __atomic_load_n(&slot->valid, __ATOMIC_ACQUIRE);
-        if (v && slot->id == id && (uint8_t)(cycle_count & slot->mask) == slot->base) {
-            memcpy(out, slot->data, slot->len);
-            // invalidate and advance tail to this+1
-            slot->valid = 0;
-            host_override_tail = (t + 1u) % HOST_OVERRIDE_CAP;
-            return true;
-        }
-        t = (t + 1u) % HOST_OVERRIDE_CAP;
-    }
-    return false;
-}
+typedef struct {
+    // --- Runtime config (injection_channel_configure()) ---
+    bool configured;
+    uint16_t payload_id;   // 11-bit CAN ID the host sends this channel's payloads on (unique)
+    uint16_t target_id;
+    uint16_t trigger_id;
+    uint8_t source_mask;   // FROM_FR1 / FROM_FR2: the side the genuine target arrives on
+    uint8_t direction;     // INJECT_DIRECTION_TO_FR1/2: the side it is injected toward
+    uint8_t cycle_mask;
+    uint8_t cycle_base;
+    bool gate_enabled;
+    uint8_t gate_byte_offset;
+    uint8_t gate_mask;
+    uint8_t gate_expect;
 
-static inline int find_cache_slot_for_id(uint16_t id, uint8_t cycle_count) {
-    for (int i = 0; i < (int)NUM_TRIGGER_RULES; i++) {
-        if (INJECT_TRIGGERS[i].target_id == id && (uint8_t)(cycle_count & INJECT_TRIGGERS[i].cycle_mask) == INJECT_TRIGGERS[i].cycle_base) return i;
-    }
-    return -1;
-}
+    // --- Last genuine target (core0 writes, core1 reads; seqlock: odd = mid-write) ---
+    volatile uint32_t template_seq;
+    bool template_valid;
+    uint8_t template_header[5];
+    uint16_t template_payload_len;
+    uint8_t template_payload[MAX_FRAME_PAYLOAD_BYTES];
+    uint8_t template_cycle;
+    uint32_t template_time_us;
 
-void try_cache_last_target_frame(uint16_t frame_id, uint8_t cycle_count, uint16_t frame_len, uint8_t *captured_bytes)
-{
-    int slot = find_cache_slot_for_id(frame_id, cycle_count);
-    if (slot < 0){
-        return;
-    }
+    // --- Host payloads (core0 fills prepared[(seq + 1) & 1], then bumps prepared_seq) ---
+    prepared_payload_t prepared[2];
+    volatile uint32_t prepared_seq;
+    uint32_t prepared_used_seq;     // core1: the last one claimed by a trigger
 
-    const trigger_rule_t *rule = &INJECT_TRIGGERS[slot];
-    if ((uint8_t)(cycle_count & rule->cycle_mask) != rule->cycle_base){
-        return;
-    }
+    // --- Frame handed to the DMA (core1 only) and its arm state ---
+    uint8_t inject_buf[INJECT_FRAME_PADDED_BYTES] __attribute__((aligned(4)));
+    bool armed;
+    uint32_t armed_at_us;
+    uint32_t armed_words;           // count word + frame words queued for the forwarder
 
-    if (frame_len > sizeof(TEMPLATES[slot].data)) {
-        return;
-    }
-    memcpy(TEMPLATES[slot].data, captured_bytes, frame_len);
-    TEMPLATES[slot].len = (uint16_t)frame_len;
-    TEMPLATES[slot].valid = 1;
-}
+    // --- Last injected frame, published to core0 for forwarding to the comma
+    // (seqlock: odd fired_seq = core1 mid-write) ---
+    volatile uint32_t fired_seq;
+    uint16_t fired_len;
+    uint8_t fired_frame[5 + MAX_FRAME_PAYLOAD_BYTES + 3];
 
-static void fix_cycle_count(uint8_t *full_frame, uint8_t cycle_count)
-{
-    // set full_frame[4] low 6 bits to cycle_count
-    full_frame[4] = (full_frame[4] & 0b11000000) | (cycle_count & 0x3F);
-}
+    // --- Diagnostics ---
+    uint32_t trigger_count;     // trigger frames seen (any cycle)
+    uint32_t full_match_count;  // ...in a target cycle with the injector on
+    uint32_t not_armed_count;   // ...but no fresh target template / gate closed / no new payload
+    uint32_t stale_count;       // ...a payload, but for a different cycle (late or early) or too old
+    uint32_t aborted_count;     // fired, but the forwarder never started it (withdrawn)
+    uint32_t inject_fire_count;
+    uint32_t last_fire_time_us;
+    bool last_fire_time_valid;
+    uint32_t payload_rx_count;          // core0: payloads accepted on payload_id
+    uint32_t payload_overwritten_count; // core0: accepted while the previous one was still unclaimed
+    uint32_t payload_rejected_count;    // core0: received but refused (no genuine frame yet / too long)
+} injection_channel_state_t;
 
-static void fix_e2e_payload(uint8_t *e2e_start_offset, uint8_t init_value, uint8_t len)
-{
-    // advance e2e alive counter lower nibble
-    uint8_t nibble = (e2e_start_offset[1] & 0x0F) + 1;
-    if (nibble == 0x0F) {
-        nibble = 0;
-    }
-    e2e_start_offset[1] = (e2e_start_offset[1] & 0xF0) | (nibble & 0x0F);
-    e2e_start_offset[0] = calculate_autosar_e2e_crc8(e2e_start_offset+1, init_value, len);
-}
+static injection_channel_state_t injection_channels[MAX_INJECTION_CHANNELS];
 
-static void inject_frame(uint8_t *full_frame, uint16_t injector_payload_length, uint8_t direction)
+static void inject_frame(uint8_t *full_frame, uint16_t len, uint8_t direction)
 {
     uint sm;
     int dma_chan;
@@ -155,53 +142,9 @@ static void inject_frame(uint8_t *full_frame, uint16_t injector_payload_length, 
         return;
     }
 
-    pio_sm_put(pio_forwarder_with_injector, sm, injector_payload_length - 1);
+    pio_sm_put(pio_forwarder_with_injector, sm, len - 1);
     dma_channel_set_read_addr((uint)dma_chan, (const void *)full_frame, false);
-    dma_channel_set_trans_count((uint)dma_chan, (injector_payload_length + 3) / 4, true);
-}
-
-// flexray_frame_t dummy_frame;
-// always fetch cache before store new value
-uint8_t replace_bytes[254];
-void __time_critical_func(try_inject_frame)(uint16_t frame_id, uint8_t cycle_count)
-{
-    if (!injector_enabled) {
-        return;
-    }
-    // Find any trigger where current frame is the "previous" id
-    for (int i = 0; i < (int)NUM_TRIGGER_RULES; i++) {
-        if (INJECT_TRIGGERS[i].trigger_id != frame_id){
-            continue;
-        }
-        if ((uint8_t)(cycle_count & INJECT_TRIGGERS[i].cycle_mask) != INJECT_TRIGGERS[i].cycle_base){
-            continue;
-        }
-
-        int target_slot = find_cache_slot_for_id(INJECT_TRIGGERS[i].target_id, cycle_count);
-        if (target_slot < 0){
-            continue;
-        }
-
-        frame_template_t *tpl = &TEMPLATES[target_slot];
-        uint8_t *tpl_payload = tpl->data+5;
-        if (!tpl->valid || tpl->len < 8){
-            continue;
-        }
-
-        bool has_data = host_override_try_pop_for(INJECT_TRIGGERS[i].target_id, cycle_count, replace_bytes);
-        if (!has_data) {
-            continue;
-        }
-
-        memcpy(tpl_payload+INJECT_TRIGGERS[i].replace_offset, replace_bytes, INJECT_TRIGGERS[i].replace_len);
-    
-        fix_e2e_payload(tpl_payload+INJECT_TRIGGERS[i].e2e_offset, INJECT_TRIGGERS[i].e2e_init_value, INJECT_TRIGGERS[i].e2e_len);
-        fix_cycle_count(tpl->data, cycle_count);
-        fix_flexray_frame_crc(tpl->data, tpl->len);
-        inject_frame(tpl->data, tpl->len, INJECT_TRIGGERS[i].direction);
-        break; // fire once per triggering frame
-        
-    }
+    dma_channel_set_trans_count((uint)dma_chan, (len + 3) / 4, true);
 }
 
 static void setup_inject_dma_channel(volatile int *chan, dma_channel_config *dc, uint sm)
@@ -222,43 +165,6 @@ static void setup_dma(void){
     setup_inject_dma_channel(&dma_inject_chan_to_fr2, &injector_to_fr2_dc, sm_forwarder_with_injector_to_fr2);
 }
 
-bool injector_submit_override(uint16_t id, uint8_t base, uint16_t len, const uint8_t *bytes)
-{
-    // Host should provide only the replacement slice, not a full frame.
-    // Match the provided id/base against a trigger rule's target_id/cycle_base
-    // and enforce len == rule->replace_len. We use the rule's cycle_mask/cycle_base.
-    if (bytes == NULL) {
-        return false;
-    }
-
-    if (len < 1 || len > MAX_FRAME_PAYLOAD_BYTES+1) {
-        return false;
-    }
-
-    uint8_t crc = calculate_autosar_e2e_crc8(bytes+1, 0xf1, len-1);
-    if (crc != bytes[0]) {
-        return false;
-    }
-
-    const trigger_rule_t *matched_rule = NULL;
-    for (int i = 0; i < (int)NUM_TRIGGER_RULES; i++) {
-        if (INJECT_TRIGGERS[i].target_id == id && INJECT_TRIGGERS[i].cycle_base == base) {
-            matched_rule = &INJECT_TRIGGERS[i];
-            break;
-        }
-    }
-    if (matched_rule == NULL) {
-        return false;
-    }
-    len = len - 1 - matched_rule->replace_offset;
-
-    if (len != matched_rule->replace_len) {
-        return false;
-    }
-    // bytes+1: skip the first byte, which is the cycle count
-    return host_override_push(id, matched_rule->cycle_mask, matched_rule->cycle_base, matched_rule->replace_len, bytes + 1 + matched_rule->replace_offset);
-}
-
 void injector_set_enabled(bool enabled)
 {
     injector_enabled = enabled;
@@ -269,118 +175,66 @@ bool injector_is_enabled(void)
     return injector_enabled;
 }
 
-// ===========================================================================
-// Generic, live-header-triggered injection channels
-//
-#ifndef INJECT_SPLICE_OFFSET_BYTES
-#define INJECT_SPLICE_OFFSET_BYTES 8
-#endif
-// Fixed number of CPU cycles (expressed here in byte-times at 10Mbit/s)
-// between the poll task's "enough bytes are available" check succeeding and
-// inject_frame() actually executing.
-#ifndef INJECT_TIMING_COMPENSATION_BYTES
-#define INJECT_TIMING_COMPENSATION_BYTES 1
-#endif
-// Generous upper bound on "bytes available since boundary" before treating
-// the boundary pointer as stale (see streamer_irq0_handler's FR1/FR2
-// fairness caveat). Must clear INJECT_SPLICE_OFFSET_BYTES with margin.
-#define INJECT_MAX_PLAUSIBLE_GAP ((uint32_t)((5 + INJECT_SPLICE_OFFSET_BYTES) * 3))
-// Upper bound on the wait for the splice point to arrive (normally a handful
-// of us at 10Mbit/s) -- purely a safety net against a stalled/disconnected
-// bus mid-frame spinning core1 forever.
-#define INJECT_SPLICE_WAIT_TIMEOUT_US 200
-// A submitted payload override not consumed within this window is discarded
-#define INJECT_OVERRIDE_TIMEOUT_US 50000
-
-typedef struct {
-    // --- Runtime config (set by injection_channel_configure()) ---
-    bool configured;
-    uint16_t target_id;
-    uint8_t source_mask;   // FROM_FR1 / FROM_FR2 / ... -- which side counts as "genuine"
-    uint8_t direction;     // INJECT_DIRECTION_TO_FR1..4 -- which side to inject the spoofed copy onto
-    uint8_t cycle_mask;
-    uint8_t cycle_base;
-    bool gate_enabled;
-    uint8_t gate_byte_offset;
-    uint8_t gate_mask;
-    uint8_t gate_expect;
-
-    // --- Cached context from genuine observed traffic (injection_channel_observe_frame) ---
-    bool template_valid;
-    uint8_t template_header[5];
-    uint16_t template_payload_len;
-    uint8_t template_payload[MAX_FRAME_PAYLOAD_BYTES];
-
-    // --- Host-submitted payload override (injection_channel_submit_payload) ---
-    bool override_valid;
-    uint16_t override_len;
-    uint8_t override_payload[MAX_FRAME_PAYLOAD_BYTES];
-    uint32_t override_submit_time_us;
-
-    // --- Scratch buffers, per-channel to avoid a fast-firing channel's DMA
-    // transfer racing a different channel's build of the same shared buffer.
-    uint8_t build_buf[5 + MAX_FRAME_PAYLOAD_BYTES + 3];
-    uint8_t inject_ready[MAX_FRAME_PAYLOAD_BYTES + 3] __attribute__((aligned(4)));
-
-    // --- Last injected frame, published to core0 for forwarding to the comma
-    // (seqlock: odd fired_seq = core1 mid-write) ---
-    volatile uint32_t fired_seq;
-    uint16_t fired_len;
-    uint8_t fired_frame[5 + MAX_FRAME_PAYLOAD_BYTES + 3];
-
-    // --- Diagnostics ---
-    uint32_t id_match_count;
-    uint32_t full_match_count;
-    uint32_t not_armed_count;
-    uint32_t inject_fire_count;
-    uint32_t last_fire_time_us;
-    bool last_fire_time_valid;
-} injection_channel_state_t;
-
-static injection_channel_state_t injection_channels[MAX_INJECTION_CHANNELS];
-
-// Stages common to every channel, before a frame_id match narrows things
-// down to a specific one -- see injection_poll_task().
-static volatile uint32_t injection_boundary_count = 0;
-static volatile uint32_t injection_stale_boundary_count = 0;
-static volatile uint32_t injection_header_read_count = 0;
-static volatile uint32_t injection_header_crc_fail_count = 0;
-
-static inline bool injection_header_crc_ok(const uint8_t *header)
+bool injection_channel_route_valid(uint8_t source_mask, uint8_t direction)
 {
-    uint16_t embedded = (uint16_t)(((uint16_t)(header[2] & 0x01) << 10) |
-                                    ((uint16_t)header[3] << 2) |
-                                    ((header[4] >> 6) & 0x03));
-    return calculate_flexray_header_crc(header) == embedded;
+    // This board has only the FR1/FR2 pair, and the injected frame goes out on the
+    // side opposite the one the genuine target arrives on: it replaces that relay.
+    return (source_mask == FROM_FR1 && direction == INJECT_DIRECTION_TO_FR2) ||
+           (source_mask == FROM_FR2 && direction == INJECT_DIRECTION_TO_FR1);
 }
 
-static int injection_channel_find(uint16_t target_id)
+static int injection_channel_find_payload(uint16_t payload_id)
 {
     for (int i = 0; i < MAX_INJECTION_CHANNELS; i++) {
-        if (injection_channels[i].configured && injection_channels[i].target_id == target_id) {
+        if (injection_channels[i].configured && injection_channels[i].payload_id == payload_id) {
             return i;
         }
     }
     return -1;
 }
 
-bool injection_channel_configure(uint16_t target_id, uint8_t source_mask, uint8_t direction,
-                                  uint8_t cycle_mask, uint8_t cycle_base,
-                                  bool gate_enabled, uint8_t gate_byte_offset,
-                                  uint8_t gate_mask, uint8_t gate_expect)
+bool injection_cycle_sets_intersect(uint8_t mask_a, uint8_t base_a, uint8_t mask_b, uint8_t base_b)
 {
-    // gate_byte_offset indexes template_payload[MAX_FRAME_PAYLOAD_BYTES];
-    // reject anything that could read out of bounds rather than trusting a
-    // host-supplied offset. Only enforced when the gate is actually enabled.
-    if (gate_enabled && gate_byte_offset >= MAX_FRAME_PAYLOAD_BYTES) {
-        return false;
-    }
-    // This board has only the FR1/FR2 pair.
-    if (direction != INJECT_DIRECTION_TO_FR1 && direction != INJECT_DIRECTION_TO_FR2) {
-        return false;
-    }
+    // The sets {c : (c & m) == b} of 6-bit cycles meet iff the bases agree on every bit both masks constrain
+    return ((base_a ^ base_b) & mask_a & mask_b & 0x3Fu) == 0;
+}
 
-    int slot = injection_channel_find(target_id);
+injection_cfg_result_t injection_channel_configure(uint16_t payload_id, uint16_t target_id, uint16_t trigger_id,
+                                                   uint8_t source_mask, uint8_t direction,
+                                                   uint8_t cycle_mask, uint8_t cycle_base,
+                                                   bool gate_enabled, uint8_t gate_byte_offset,
+                                                   uint8_t gate_mask, uint8_t gate_expect, uint8_t *slot_out)
+{
+    if (gate_enabled && gate_byte_offset >= MAX_FRAME_PAYLOAD_BYTES) {
+        return INJ_CFG_BAD_ARG;
+    }
+    if (!injection_channel_route_valid(source_mask, direction) || trigger_id == target_id ||
+        target_id == 0 || target_id > 2047 || trigger_id == 0 || trigger_id > 2047 ||
+        payload_id == 0 || payload_id > 0x7FF || (cycle_base & ~(cycle_mask & 0x3Fu)) != 0) {
+        return INJ_CFG_BAD_ARG;
+    }
+    cycle_mask &= 0x3F;
+
+    // Same payload_id and target_id: reconfigure that channel; same payload_id, other target: taken
+    int slot = injection_channel_find_payload(payload_id);
+    if (slot >= 0 && injection_channels[slot].target_id != target_id) {
+        return INJ_CFG_ID_IN_USE;
+    }
+    for (int i = 0; i < MAX_INJECTION_CHANNELS; i++) {
+        const injection_channel_state_t *o = &injection_channels[i];
+        if (!o->configured || i == slot) {
+            continue;
+        }
+        if (o->target_id == target_id) {
+            if (injection_cycle_sets_intersect(o->cycle_mask, o->cycle_base, cycle_mask, cycle_base)) {
+                return INJ_CFG_CYCLE_OVERLAP;
+            }
+        } else if (payload_id == o->target_id || target_id == o->payload_id) {
+            // An 11-bit ID that already stands for another frame's channel(s) would
+            // make payload routing and UNCONFIGURE ambiguous
+            return INJ_CFG_ID_IN_USE;
+        }
+    }
     if (slot < 0) {
         for (int i = 0; i < MAX_INJECTION_CHANNELS; i++) {
             if (!injection_channels[i].configured) {
@@ -390,13 +244,17 @@ bool injection_channel_configure(uint16_t target_id, uint8_t source_mask, uint8_
         }
     }
     if (slot < 0) {
-        return false; // MAX_INJECTION_CHANNELS already in use by other target_ids
+        return INJ_CFG_NO_SPACE;
     }
 
     injection_channel_state_t *ch = &injection_channels[slot];
+    ch->configured = false;   // the trigger interrupt skips the channel while it is rewritten
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
     ch->template_valid = false;
-    ch->override_valid = false;
+    ch->prepared_used_seq = ch->prepared_seq;
+    ch->payload_id = payload_id;
     ch->target_id = target_id;
+    ch->trigger_id = trigger_id;
     ch->source_mask = source_mask;
     ch->direction = direction;
     ch->cycle_mask = cycle_mask;
@@ -405,214 +263,239 @@ bool injection_channel_configure(uint16_t target_id, uint8_t source_mask, uint8_
     ch->gate_byte_offset = gate_byte_offset;
     ch->gate_mask = gate_mask;
     ch->gate_expect = gate_expect;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
     ch->configured = true;
-    return true;
+    if (slot_out) {
+        *slot_out = (uint8_t)slot;
+    }
+    return INJ_CFG_OK;
 }
 
-void injection_channel_unconfigure(uint16_t target_id)
+uint8_t injection_channel_unconfigure(uint16_t id)
 {
-    int slot = injection_channel_find(target_id);
-    if (slot < 0) {
+    int slot = injection_channel_find_payload(id);
+    if (slot >= 0) {
+        injection_channels[slot].configured = false;
+        return 1;
+    }
+    uint8_t removed = 0;
+    for (int i = 0; i < MAX_INJECTION_CHANNELS; i++) {
+        if (injection_channels[i].configured && injection_channels[i].target_id == id) {
+            injection_channels[i].configured = false;
+            removed++;
+        }
+    }
+    return removed;
+}
+
+static uint8_t next_matching_cycle(const injection_channel_state_t *ch, uint8_t cycle)
+{
+    for (int i = 0; i < 64; i++) {
+        cycle = (uint8_t)((cycle + 1u) & 0x3Fu);
+        if ((cycle & ch->cycle_mask) == ch->cycle_base) {
+            break;
+        }
+    }
+    return cycle;
+}
+
+// Core0: a genuine (non-null) frame was received from source in cycle_count.
+void injection_channel_observe_frame(uint8_t source, uint16_t frame_id, uint8_t cycle_count,
+                                     uint16_t frame_length, const uint8_t *captured_bytes)
+{
+    if (frame_length < (uint16_t)(5 + 2 + 3) || frame_length > (uint16_t)(5 + MAX_FRAME_PAYLOAD_BYTES + 3)) {
         return;
     }
-    injection_channels[slot] = (injection_channel_state_t){0};
+    uint16_t payload_len = (uint16_t)(frame_length - 8);
+    // Each channel on this target whose cycle set includes this cycle caches it (at
+    // most one per source side: channels sharing a target have disjoint cycle sets).
+    for (int i = 0; i < MAX_INJECTION_CHANNELS; i++) {
+        injection_channel_state_t *ch = &injection_channels[i];
+        if (!ch->configured || ch->target_id != frame_id || (source & ch->source_mask) == 0 ||
+            (cycle_count & ch->cycle_mask) != ch->cycle_base) {
+            continue;
+        }
+        ch->template_seq++;
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        memcpy(ch->template_header, captured_bytes, 5);
+        memcpy(ch->template_payload, captured_bytes + 5, payload_len);
+        ch->template_payload_len = payload_len;
+        ch->template_cycle = cycle_count;
+        ch->template_time_us = time_us_32();
+        ch->template_valid = true;
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        ch->template_seq++;
+    }
 }
 
-bool injection_channel_submit_payload(uint16_t target_id, const uint8_t *payload, uint16_t len)
+// Core0: the host's payload on payload_id, for the next frame in that channel's
+// cycles after the genuine one it was built from (the latest template). Bytes past
+// len come from that genuine frame.
+bool injection_channel_submit_payload(uint16_t payload_id, const uint8_t *payload, uint16_t len)
 {
-    int slot = injection_channel_find(target_id);
-    if (slot < 0 || payload == NULL || len > MAX_FRAME_PAYLOAD_BYTES) {
+    int slot = injection_channel_find_payload(payload_id);
+    if (slot < 0) {
         return false;
     }
     injection_channel_state_t *ch = &injection_channels[slot];
-    memcpy(ch->override_payload, payload, len);
-    ch->override_len = len;
-    ch->override_submit_time_us = time_us_32();
-    ch->override_valid = true;
+    if (payload == NULL || len > MAX_FRAME_PAYLOAD_BYTES || !ch->template_valid) {
+        ch->payload_rejected_count++;
+        return false;
+    }
+    uint32_t seq = ch->prepared_seq;
+    if (seq != ch->prepared_used_seq) {
+        ch->payload_overwritten_count++;   // the previous one was never claimed by a trigger
+    }
+    prepared_payload_t *p = &ch->prepared[(seq + 1u) & 1u];
+    uint16_t full = ch->template_payload_len;
+    uint16_t n = len < full ? len : full;
+    memcpy(p->payload, payload, n);
+    if (n < full) {
+        memcpy(p->payload + n, ch->template_payload + n, (size_t)(full - n));
+    }
+    p->len = full;
+    p->cycle = next_matching_cycle(ch, ch->template_cycle);
+    p->time_us = time_us_32();
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    ch->prepared_seq = seq + 1u;
+    ch->payload_rx_count++;
     return true;
 }
 
-void injection_channel_observe_frame(uint8_t source, uint16_t frame_id, uint8_t cycle_count,
-                                      uint16_t frame_length, const uint8_t *captured_bytes)
+static inline bool header_crc_ok(const uint8_t *header)
 {
-    int slot = injection_channel_find(frame_id);
-    if (slot < 0) {
-        return;
-    }
-    injection_channel_state_t *ch = &injection_channels[slot];
-    if ((source & ch->source_mask) == 0) {
-        return;
-    }
-    if ((cycle_count & ch->cycle_mask) != ch->cycle_base) {
-        return;
-    }
-    if (frame_length < (uint16_t)(5 + 2) || frame_length > (uint16_t)(5 + sizeof(ch->template_payload) + 3)) {
-        return;
-    }
-
-    uint16_t payload_len = (uint16_t)(frame_length - 8);
-    memcpy(ch->template_header, captured_bytes, 5);
-    memcpy(ch->template_payload, captured_bytes + 5, payload_len);
-    ch->template_payload_len = payload_len;
-    ch->template_valid = true;
+    uint16_t embedded = (uint16_t)(((uint16_t)(header[2] & 0x01) << 10) |
+                                    ((uint16_t)header[3] << 2) |
+                                    ((header[4] >> 6) & 0x03));
+    return calculate_flexray_header_crc(header) == embedded;
 }
 
-// Watches FR1's raw ring buffer for the next frame boundary and, as
-// soon as a header is available, checks it against every configured
-// channel's target_id.
-void __time_critical_func(injection_poll_task)(void)
+// Core1: a channel's frame is still queued toward this side. Re-pointing the shared
+// DMA channel / TX FIFO now would corrupt it.
+static bool direction_busy(uint8_t direction)
 {
-    static uint32_t last_boundary = 0;
-    static bool boundary_inited = false;
-    static bool reacted_this_frame = false;
-
-    uint32_t boundary_now = streamer_fr1_prev_write_idx();
-    if (!boundary_inited) {
-        last_boundary = boundary_now;
-        boundary_inited = true;
-        return;
-    }
-    if (boundary_now != last_boundary) {
-        last_boundary = boundary_now;
-        reacted_this_frame = false;
-        injection_boundary_count++;
-    }
-    if (reacted_this_frame) {
-        return;
-    }
-
-    // injector_enabled is the same top-level kill switch injector_set_enabled()
-    // exposes over the control channel (op 0x91) -- shared with the
-    // adjacency-triggered mechanism above.
-    bool any_configured = injector_enabled;
-    if (any_configured) {
-        any_configured = false;
-        for (int i = 0; i < MAX_INJECTION_CHANNELS; i++) {
-            if (injection_channels[i].configured) {
-                any_configured = true;
-                break;
-            }
+    for (int i = 0; i < MAX_INJECTION_CHANNELS; i++) {
+        if (injection_channels[i].armed && injection_channels[i].direction == direction) {
+            return true;
         }
     }
-    if (!any_configured) {
-        return; // nothing to do -- avoid the ring-read overhead entirely when unused/disabled
-    }
+    return false;
+}
 
-    uint32_t idx_now = streamer_fr1_current_write_idx();
-    uint32_t available = (idx_now - last_boundary) & FR1_RING_MASK;
-    if (available > INJECT_MAX_PLAUSIBLE_GAP) {
-        reacted_this_frame = true;
-        injection_stale_boundary_count++;
-        return;
-    }
-    if (available < 5) {
-        return;
-    }
-
-    uint8_t header[5];
-    streamer_fr1_read_bytes(last_boundary, header, 5);
-    reacted_this_frame = true;
-    injection_header_read_count++;
-
-    if (!injection_header_crc_ok(header)) {
-        injection_header_crc_fail_count++;
-        return;
-    }
-
-    uint16_t frame_id = (uint16_t)(((uint16_t)(header[0] & 0x07) << 8) | header[1]);
-    uint8_t cycle_count = header[4] & 0x3F;
-
-    int slot = injection_channel_find(frame_id);
-    if (slot < 0) {
-        return;
-    }
-    injection_channel_state_t *ch = &injection_channels[slot];
-    ch->id_match_count++;
-
-    if ((cycle_count & ch->cycle_mask) != ch->cycle_base) {
-        return;
-    }
-    ch->full_match_count++;
-
-    if (!ch->template_valid) {
-        ch->not_armed_count++;
-        return;
-    }
-    if (!ch->override_valid) {
-        ch->not_armed_count++;
-        return;
-    }
-    if ((uint32_t)(time_us_32() - ch->override_submit_time_us) > INJECT_OVERRIDE_TIMEOUT_US) {
-        ch->override_valid = false;
-        ch->not_armed_count++;
-        return;
-    }
-    if (ch->gate_enabled &&
-        (ch->template_payload[ch->gate_byte_offset] & ch->gate_mask) != ch->gate_expect) {
-        ch->not_armed_count++;
-        return;
-    }
-    uint16_t payload_len = ch->template_payload_len;
-    if (INJECT_SPLICE_OFFSET_BYTES >= payload_len) {
-        // Misconfigured (splice offset doesn't fit this target's real
-        // payload length) or the real frame is unexpectedly short.
-        ch->not_armed_count++;
-        return;
-    }
-
-    // Wait for the live relay to pass INJECT_SPLICE_OFFSET_BYTES payload
-    // bytes before committing to inject
-    uint32_t splice_target = (uint32_t)(5 + INJECT_SPLICE_OFFSET_BYTES - INJECT_TIMING_COMPENSATION_BYTES);
-    uint32_t wait_start_us = time_us_32();
-    for (;;) {
-        idx_now = streamer_fr1_current_write_idx();
-        available = (idx_now - last_boundary) & FR1_RING_MASK;
-        if (available >= splice_target) {
-            break;
+// Core1, streamer frame-end interrupt: a frame with this 5-byte header just ended.
+void __time_critical_func(injection_on_frame_end)(const uint8_t *header_in)
+{
+    uint16_t frame_id = (uint16_t)(((uint16_t)(header_in[0] & 0x07) << 8) | header_in[1]);
+    uint8_t cycle_count = header_in[4] & 0x3F;
+    int header_checked = -1;   // the CRC only for a frame that is someone's trigger
+    for (int i = 0; i < MAX_INJECTION_CHANNELS; i++) {
+        injection_channel_state_t *ch = &injection_channels[i];
+        if (!ch->configured || ch->trigger_id != frame_id) {
+            continue;
         }
-        if (available > INJECT_MAX_PLAUSIBLE_GAP) {
-            injection_stale_boundary_count++;
-            return;
+        if (header_checked < 0) {
+            header_checked = header_crc_ok(header_in) ? 1 : 0;
         }
-        if ((uint32_t)(time_us_32() - wait_start_us) > INJECT_SPLICE_WAIT_TIMEOUT_US) {
-            return;
+        if (!header_checked) {
+            continue;
         }
+        ch->trigger_count++;
+        // The target follows its trigger in the same cycle.
+        if (!injector_enabled || (cycle_count & ch->cycle_mask) != ch->cycle_base || ch->armed) {
+            continue;
+        }
+        ch->full_match_count++;
+        if (direction_busy(ch->direction)) {
+            ch->not_armed_count++;
+            continue;
+        }
+        uint32_t now = time_us_32();
+
+        // Header and gate from the latest genuine target, consistently.
+        uint32_t s1 = ch->template_seq;
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        bool usable = (s1 & 1u) == 0 && ch->template_valid &&
+                      (uint32_t)(now - ch->template_time_us) <= INJECT_TEMPLATE_MAX_AGE_US &&
+                      (!ch->gate_enabled ||
+                       (ch->template_payload[ch->gate_byte_offset] & ch->gate_mask) == ch->gate_expect);
+        uint8_t header[5];
+        memcpy(header, ch->template_header, 5);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (!usable || ch->template_seq != s1) {
+            ch->not_armed_count++;
+            continue;
+        }
+
+        uint32_t seq = ch->prepared_seq;
+        if (seq == ch->prepared_used_seq) {
+            ch->not_armed_count++;
+            continue;
+        }
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        ch->prepared_used_seq = seq;   // claimed: used here or not at all
+        const prepared_payload_t *p = &ch->prepared[seq & 1u];
+        if (p->cycle != cycle_count || (uint32_t)(now - p->time_us) > INJECT_PAYLOAD_MAX_AGE_US) {
+            ch->stale_count++;
+            continue;
+        }
+
+        uint8_t *buf = ch->inject_buf;
+        uint16_t frame_len = (uint16_t)(5 + p->len + 3);
+        memcpy(buf, header, 5);
+        buf[4] = (uint8_t)((buf[4] & 0xC0) | (cycle_count & 0x3F));
+        memcpy(buf + 5, p->payload, p->len);
+        fix_flexray_frame_crc(buf, frame_len);
+        inject_frame(buf, frame_len, ch->direction);
+        ch->armed = true;
+        ch->armed_at_us = now;
+        ch->armed_words = 1u + (frame_len + 3u) / 4u;
+
+        // Publish what went out
+        ch->fired_seq++;
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        ch->fired_len = frame_len;
+        memcpy(ch->fired_frame, buf, frame_len);
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        ch->fired_seq++;
+
+        ch->inject_fire_count++;
+        ch->last_fire_time_us = now;
+        ch->last_fire_time_valid = true;
     }
+}
 
-    // Build the full header+payload+CRC live
-    uint8_t *buf = ch->build_buf;
-    memcpy(buf, ch->template_header, 5);
-    buf[4] = (uint8_t)((buf[4] & 0xC0) | (cycle_count & 0x3F));
-    memcpy(buf + 5, ch->template_payload, payload_len);
-    uint16_t override_copy_len = ch->override_len;
-    if (override_copy_len > payload_len) {
-        override_copy_len = payload_len;
+// Core1 main loop: clears the arm once the forwarder has sent the frame, or withdraws
+// a frame it never started (the target's slot stayed empty) before it can land on a
+// later frame.
+void __time_critical_func(injection_guard_task)(void)
+{
+    for (int i = 0; i < MAX_INJECTION_CHANNELS; i++) {
+        injection_channel_state_t *ch = &injection_channels[i];
+        if (!ch->armed) {
+            continue;
+        }
+        bool to_fr1 = ch->direction == INJECT_DIRECTION_TO_FR1;
+        uint sm = to_fr1 ? sm_forwarder_with_injector_to_fr1 : sm_forwarder_with_injector_to_fr2;
+        uint chan = (uint)(to_fr1 ? dma_inject_chan_to_fr1 : dma_inject_chan_to_fr2);
+        // TRANS_COUNT's top nibble is the RP2350 DMA trigger mode, not part of the count.
+        uint32_t queued = pio_sm_get_tx_fifo_level(pio_forwarder_with_injector, sm) +
+                          (dma_channel_is_busy(chan) ? (dma_channel_hw_addr(chan)->transfer_count & 0x0FFFFFFFu) : 0u);
+        if (queued == 0u) {
+            ch->armed = false;   // sent
+            continue;
+        }
+        if ((uint32_t)(time_us_32() - ch->armed_at_us) <= INJECT_ARM_TIMEOUT_US) {
+            continue;
+        }
+        if (queued >= ch->armed_words) {
+            // Nothing taken: the forwarder never entered injector mode. Withdraw it.
+            dma_channel_abort(chan);
+            pio_sm_clear_fifos(pio_forwarder_with_injector, sm);
+            ch->aborted_count++;
+            ch->armed = false;
+        }
+        // Otherwise it is mid-frame; let it finish.
     }
-    if (override_copy_len > INJECT_SPLICE_OFFSET_BYTES) {
-        memcpy(buf + 5 + INJECT_SPLICE_OFFSET_BYTES,
-               ch->override_payload + INJECT_SPLICE_OFFSET_BYTES,
-               (size_t)(override_copy_len - INJECT_SPLICE_OFFSET_BYTES));
-    }
-    fix_flexray_frame_crc(buf, (uint16_t)(5 + payload_len + 3));
-
-    // Copy the spliced region into the aligned, DMA-safe staging buffer
-    uint16_t splice_len = (uint16_t)(payload_len - INJECT_SPLICE_OFFSET_BYTES);
-    uint16_t inject_len = (uint16_t)(splice_len + 3);
-    memcpy(ch->inject_ready, buf + 5 + INJECT_SPLICE_OFFSET_BYTES, inject_len);
-
-    inject_frame(ch->inject_ready, inject_len, ch->direction);
-
-    // Publish what actually went out
-    ch->fired_seq++;
-    __atomic_thread_fence(__ATOMIC_RELEASE);
-    ch->fired_len = (uint16_t)(5 + payload_len + 3);
-    memcpy(ch->fired_frame, buf, ch->fired_len);
-    __atomic_thread_fence(__ATOMIC_RELEASE);
-    ch->fired_seq++;
-
-    ch->inject_fire_count++;
-    ch->last_fire_time_us = time_us_32();
-    ch->last_fire_time_valid = true;
 }
 
 void injection_channel_get_funnel(uint8_t idx, injection_channel_funnel_t *out)
@@ -623,10 +506,22 @@ void injection_channel_get_funnel(uint8_t idx, injection_channel_funnel_t *out)
     }
     injection_channel_state_t *ch = &injection_channels[idx];
     out->configured = ch->configured;
+    out->payload_id = ch->payload_id;
     out->target_id = ch->target_id;
-    out->id_match = ch->id_match_count;
+    out->cycle_mask = ch->cycle_mask;
+    out->cycle_base = ch->cycle_base;
+    out->source_mask = ch->source_mask;
+    out->direction = ch->direction;
+    out->gate_enabled = ch->gate_enabled;
+    out->payload_rx = ch->payload_rx_count;
+    out->payload_overwritten = ch->payload_overwritten_count;
+    out->payload_rejected = ch->payload_rejected_count;
+    out->trigger_id = ch->trigger_id;
+    out->trigger = ch->trigger_count;
     out->full_match = ch->full_match_count;
     out->not_armed = ch->not_armed_count;
+    out->stale = ch->stale_count;
+    out->aborted = ch->aborted_count;
     out->inject_fire = ch->inject_fire_count;
     out->last_fire_time_valid = ch->last_fire_time_valid;
     out->last_fire_time_us = ch->last_fire_time_us;
@@ -655,14 +550,6 @@ bool injection_channel_take_fired(uint8_t idx, uint8_t *frame_out, uint16_t *len
     *last_seq = s1;
     *len_out = len;
     return true;
-}
-
-void injection_get_shared_funnel(injection_shared_funnel_t *out)
-{
-    out->boundary = injection_boundary_count;
-    out->stale_boundary = injection_stale_boundary_count;
-    out->header_read = injection_header_read_count;
-    out->header_crc_fail = injection_header_crc_fail_count;
 }
 
 void setup_forwarder_with_injector(PIO pio,

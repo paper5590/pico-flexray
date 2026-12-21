@@ -6,7 +6,7 @@ A Raspberry Pi RP2350-based FlexRay man-in-the-middle (MITM) bridge that forward
 - Core features:
   - Continuous, bidirectional FlexRay frame forwarding (vehicle ↔ ECU), with a hardware fail-safe bypass relay
   - CAN-FD link to the comma (panda bus 1): heartbeat with firmware version, control commands, forwarding of all FlexRay traffic for logging, mirrored-ID injection payloads, and over-the-air (CAN-FD) firmware updates with automatic rollback -- see [`docs/canfd_protocol.md`](docs/canfd_protocol.md)
-  - Generic, runtime-configured signal injection (no firmware rebuild needed per vehicle/signal) alongside the original compiled-in adjacency-trigger mechanism -- see "Generic signal injection" below
+  - Runtime-configured, adjacency-triggered whole-frame injection (no firmware rebuild needed per vehicle/signal) -- see "Generic signal injection" below
   - USB interface is Panda-compatible, with an optional CDC console on the same port (bench use)
 
 ### Target hardware: Polestar harness box
@@ -38,7 +38,7 @@ ninja -C build
 
 Artifacts: `build/pico_flexray.uf2` (factory flashing) and `build/pico_flexray.bin` (CAN-FD OTA). The firmware version is `project(VERSION ...)` in `CMakeLists.txt`; it is reported in the heartbeat and stamped into the image for the bootrom's A/B selection, so **bump at least the patch for every image that will be flashed over the air**.
 
-Useful options: `-DFORWARD_DEFAULT_ALL=ON` (forward all FlexRay traffic from boot; default OFF = forward nothing until the comma subscribes), `-DCANFD_MAX_DATA_RATE=0` (never negotiate above 2 Mbit/s), `-DCONSOLE_OVER_USB=OFF` (UART-only console), `-DINJECT_SPLICE_OFFSET_BYTES=N` (see below).
+Useful options: `-DFORWARD_DEFAULT_ALL=ON` (forward all FlexRay traffic from boot; default OFF = forward nothing until the comma subscribes), `-DCANFD_MAX_DATA_RATE=0` (never negotiate above 2 Mbit/s), `-DCONSOLE_OVER_USB=OFF` (UART-only console).
 
 **Factory flash (PC, before shipping/installing):** hold BOOT on the XIAO while plugging in USB, then
 

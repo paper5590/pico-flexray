@@ -8,7 +8,7 @@
 // Major: breaking change (a CMD with a different major is rejected).
 // Minor: backwards-compatible additions.
 #define CTRL_PROTO_MAJOR 1
-#define CTRL_PROTO_MINOR 2
+#define CTRL_PROTO_MINOR 3
 #define CTRL_PROTO_VERSION ((CTRL_PROTO_MAJOR << 4) | CTRL_PROTO_MINOR)
 
 // --- Extended (29-bit) control block ---
@@ -35,13 +35,14 @@
     ((((uint32_t)(tag)) << 19) | (((uint32_t)(src) & 3u) << 17) | \
      (((uint32_t)(fid) & 0x7FFu) << 6) | ((uint32_t)(cyc) & 0x3Fu))
 
-// --- Standard (11-bit) IDs, comma -> box: ID N = injection payload for FlexRay frame N ---
+// --- Standard (11-bit) IDs, comma -> box: injection payloads, one ID per channel (its payload_id;
+//     target_id by default, so ID N = payload for FlexRay frame N) ---
 
 // --- CMD opcodes: CMD payload = [proto_ver][cmd][seq][arg_len][args...] ---
-#define CMD_GET_STATUS          0x01  // args: [page]
+#define CMD_GET_STATUS          0x01  // args: [page] 0-4
 #define CMD_INJECTOR_ENABLE     0x02  // args: [enable]
-#define CMD_CHANNEL_CONFIGURE   0x03  // args: [schema_ver][field_len][fields...] (v1 fields, see docs)
-#define CMD_CHANNEL_UNCONFIGURE 0x04  // args: [u16 target_id]
+#define CMD_CHANNEL_CONFIGURE   0x03  // args: [schema_ver][field_len][fields...]
+#define CMD_CHANNEL_UNCONFIGURE 0x04  // args: [u16 payload_id, or target_id = all its channels]
 #define CMD_SUBSCRIBE           0x05  // args: [mode][count][count x {u16 id, u8 cycle_mask, u8 cycle_base}]
 #define CMD_ENTER_MITM          0x06
 #define CMD_ENTER_BYPASS        0x07

@@ -127,7 +127,7 @@ static void handle_can_send_chunk(const uint8_t *data, uint16_t len)
             uint32_t word_4b = (uint32_t)header[1] | ((uint32_t)header[2] << 8) |
                                 ((uint32_t)header[3] << 16) | ((uint32_t)header[4] << 24);
             uint16_t address = (uint16_t)(word_4b >> 3);
-            // No-op if address doesn't match any configured injection channel
+            // No-op unless address is some injection channel's payload_id
             (void)injection_channel_submit_payload(address, dat, dat_len);
         } else {
             printf("CAN send packet checksum mismatch, dropping\n");
@@ -463,7 +463,7 @@ static bool handle_control_write(uint8_t rhport, tusb_control_request_t const *r
     }
 
     case PANDA_FLEXRAY_CHANNEL_UNCONFIGURE: {
-        // wValue = target_id
+        // wValue = payload_id, or a target_id to remove all of its channels
         uint8_t id[2] = {(uint8_t)request->wValue, (uint8_t)(request->wValue >> 8)};
         usb_box_cmd(CMD_CHANNEL_UNCONFIGURE, id, 2);
         handled = true;
@@ -534,18 +534,6 @@ static bool handle_control_data_stage(tusb_control_request_t const *request, uin
         }
         return true;
 
-    case PANDA_FLEXRAY_INJECT_OVERRIDE:
-        // [u16 id][u8 base][u16 len][len bytes slice] -- adjacency mechanism
-        if (len >= 5) {
-            uint16_t id = (uint16_t)(data[0] | ((uint16_t)data[1] << 8));
-            uint8_t base = data[2];
-            uint16_t flen = (uint16_t)(data[3] | ((uint16_t)data[4] << 8));
-            if ((uint16_t)(len - 5) >= flen) {
-                (void)injector_submit_override(id, base, flen, &data[5]);
-            }
-        }
-        return true;
-
     case PANDA_FLEXRAY_CHANNEL_CONFIGURE:
         // [u8 version][u8 field_len][field_len bytes of fields] -- identical to
         // CMD_CHANNEL_CONFIGURE's args; see docs/canfd_protocol.md.
@@ -557,16 +545,16 @@ static bool handle_control_data_stage(tusb_control_request_t const *request, uin
         return true;
 
     case PANDA_FLEXRAY_CHANNEL_SUBMIT:
-        // [u16 target_id][u16 len][len bytes payload] -- manual/debug path.
+        // [u16 payload_id][u16 len][len bytes payload] -- manual/debug path.
         // The primary path for a real openpilot integration is a normal CAN
         // send on EP3 (see handle_can_send_chunk()); this control-transfer
         // path exists for bench-test / manual tooling that doesn't want to
         // speak the full real-panda CAN packet format.
         if (len >= 4) {
-            uint16_t target_id = (uint16_t)(data[0] | ((uint16_t)data[1] << 8));
+            uint16_t payload_id = (uint16_t)(data[0] | ((uint16_t)data[1] << 8));
             uint16_t plen = (uint16_t)(data[2] | ((uint16_t)data[3] << 8));
             if ((uint16_t)(len - 4) >= plen) {
-                (void)injection_channel_submit_payload(target_id, &data[4], plen);
+                (void)injection_channel_submit_payload(payload_id, &data[4], plen);
             }
         }
         return true;
